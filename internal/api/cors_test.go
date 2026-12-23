@@ -40,6 +40,9 @@ func TestCORSPreflightAllowedOrigin(t *testing.T) {
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
 		t.Errorf("allow-origin = %q", got)
 	}
+	if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
+		t.Errorf("allow-methods = %q, want POST to be allowed", got)
+	}
 }
 
 func TestCORSRejectsUnknownOrigin(t *testing.T) {

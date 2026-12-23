@@ -130,6 +130,29 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/api/admin/grants/import": map[string]any{
+			"post": map[string]any{
+				"summary":     "Validate and import grants against escrow contract state",
+				"operationId": "importGrants",
+				"requestBody": map[string]any{
+					"required": true,
+					"content": map[string]any{
+						"application/json": map[string]any{
+							"schema": map[string]any{
+								"type":  "array",
+								"items": map[string]any{"$ref": "#/components/schemas/GrantImportInput"},
+							},
+						},
+					},
+				},
+				"responses": map[string]any{
+					"200": responseRef("GrantImportResponse"),
+					"400": errorResponse(),
+					"500": errorResponse(),
+					"503": errorResponse(),
+				},
+			},
+		},
 		"/api/activity": map[string]any{
 			"get": map[string]any{
 				"summary":     "Recent indexed activity",
@@ -260,6 +283,43 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Grants": arrayOf("Grant"),
+		"GrantImportInput": map[string]any{
+			"type": "object",
+			"required": []string{
+				"grant_id", "sponsor", "beneficiary", "institution", "token",
+				"term_amount", "terms_total", "next_term", "status", "created_at",
+			},
+			"properties": map[string]any{
+				"grant_id":    integer(),
+				"sponsor":     str(),
+				"beneficiary": str(),
+				"institution": str(),
+				"token":       str(),
+				"term_amount": integer(),
+				"terms_total": integer(),
+				"next_term":   integer(),
+				"status":      str(),
+				"created_at":  integer(),
+			},
+		},
+		"GrantImportItemResult": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"index":    integer(),
+				"grant_id": integer(),
+				"status":   str(),
+				"error":    str(),
+			},
+		},
+		"GrantImportResponse": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"total":     integer(),
+				"succeeded": integer(),
+				"failed":    integer(),
+				"results":   arrayOf("GrantImportItemResult"),
+			},
+		},
 		"DueTerm": map[string]any{
 			"type": "object",
 			"properties": map[string]any{

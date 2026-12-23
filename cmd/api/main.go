@@ -102,6 +102,7 @@ func main() {
 		Addr: net.JoinHostPort(cfg.Host, cfg.Port),
 		Handler: api.New(st).
 			SetActivityBroker(broker).
+			SetGrantStateReader(esc).
 			WithReadinessMaxStale(time.Duration(cfg.ReadinessMaxStaleSeconds)*time.Second).
 			RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
