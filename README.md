@@ -49,8 +49,36 @@ them into a Postgres read model the frontend can query.
 | `GET /api/subscriptions/stream?address=` | Server-Sent Events stream of queued notifications for a subscriber (text/event-stream) |
 | `GET /api/stats` | protocol counters |
 | `GET /api/indexer` | indexing progress, lag, skipped history, last reconciliation |
+| `POST /api/webhooks` | register a callback URL for grant state changes (returns the signing secret once) |
+| `GET /api/webhooks` | registered webhook subscriptions (secrets omitted) |
+| `DELETE /api/webhooks/{id}` | unregister a webhook subscription and its delivery log |
+| `GET /api/webhooks/{id}/deliveries?limit=` | webhook delivery log with attempt, status and error details |
+| `GET /api/notification-preferences/{address}` | one sponsor's notification preferences (`404` until configured) |
+| `POST /api/notification-preferences` | create a sponsor's notification preferences (`409` if they already exist) |
+| `PUT /api/notification-preferences/{address}` | create or replace a sponsor's notification preferences |
+| `DELETE /api/notification-preferences/{address}` | delete a sponsor's notification preferences |
 | `GET /openapi.json` | OpenAPI 3.1 description of every route above; a drift test keeps it in sync |
 | `GET /metrics` | Prometheus metrics (indexer lag, event/RPC counters, request-duration histogram) |
+
+### API versioning
+
+API routes are selected by URL prefix through a router-level version
+multiplexer that delegates each prefix to its own handler set:
+
+- **`/api/v1/...`** — the current stable contract.
+- **`/api/v2/...`** — the next breaking-change line. Breaking changes ship
+  here, never in an existing version.
+- **`/api/...`** — unversioned, deprecated alias of `/api/v1`. Responses carry
+  a `Deprecation: true` header and a `Link` header pointing at the replacement
+  URL.
+
+**Deprecation policy:** a deprecated version keeps working unchanged for a
+minimum 90-day overlap after its replacement is published, then is removed.
+The policy is also documented in the OpenAPI spec (`GET /openapi.json`,
+`x-deprecation-policy`).
+
+The endpoints below are listed with the unversioned path; prefix them with
+`/api/v1` (or `/api/v2`) to pin a version.
 
 ### Errors
 
@@ -113,6 +141,39 @@ the API stays fast as the index grows:
   activity), and the cursor encodes the last row's sort keys, so pages never
   skip or duplicate rows as the underlying data changes.
 
+## Webhooks
+
+Register a callback URL to receive a signed JSON `POST` whenever a grant changes
+state. Supported events are `grant.created`, `grant.funded`, `grant.attested`,
+`grant.disputed`, `grant.released` and `grant.cancelled` (or `"*"` for all).
+
+```bash
+curl -s -X POST localhost:8080/api/webhooks \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/hooks/tuitio","events":["grant.released"]}'
+```
+
+The response includes the generated `secret`. Each delivery sends:
+
+| Header | Meaning |
+|---|---|
+| `X-Tuitio-Event` | event type, e.g. `grant.released` |
+| `X-Tuitio-Delivery` | unique delivery id |
+| `X-Tuitio-Timestamp` | unix seconds used in the signature |
+| `X-Tuitio-Signature` | `sha256=` + hex HMAC-SHA256 of `<timestamp>.<raw body>` using the secret |
+
+Verify the signature over the **raw request body** before parsing it, and reject
+stale timestamps to block replays. The body is an envelope:
+
+```json
+{"event":"grant.released","grant_id":0,"ledger":123,"tx_hash":"...","contract":"...","data":{}}
+```
+
+A non-2xx response or network error is retried with exponential backoff
+(`WEBHOOK_BASE_BACKOFF_SECONDS`, doubled per attempt, capped at 1 hour). After
+`WEBHOOK_MAX_ATTEMPTS` the delivery is marked `failed`. Every attempt is stored
+in `webhook_deliveries` and visible at `GET /api/webhooks/{id}/deliveries`.
+
 ### Subscriptions and notifications
 
 Any address can subscribe to updates on specific grants or institutions. An
@@ -146,6 +207,25 @@ curl -N 'localhost:8080/api/subscriptions/stream?address=GWATCHER'  # SSE delive
   then marks the notification `failed`. SSE notifications are marked
   `delivered` once written to the subscriber's stream.
 - `POST` and `DELETE` are allowed in CORS when `ALLOWED_ORIGINS` is set.
+
+### Notification preferences
+
+Sponsors choose which grant events trigger a notification. Preferences are
+stored one row per sponsor address in `notification_preferences`. The four
+event flags are `attestation`, `dispute`, `release` and `expiry`; each defaults
+to `true` when omitted on create or replace. Request bodies are JSON and reject
+unknown fields.
+
+```bash
+curl -s -X POST localhost:8080/api/notification-preferences \
+  -H 'Content-Type: application/json' \
+  -d '{"sponsor_address":"GSPONSOR","attestation":true,"dispute":false,"release":true,"expiry":false}'
+curl -s localhost:8080/api/notification-preferences/GSPONSOR
+curl -s -X PUT localhost:8080/api/notification-preferences/GSPONSOR \
+  -H 'Content-Type: application/json' \
+  -d '{"attestation":false,"dispute":true}'
+curl -s -X DELETE localhost:8080/api/notification-preferences/GSPONSOR
+```
 
 ## Verify in 3 minutes
 
@@ -267,7 +347,9 @@ the indexer may go without advancing before `/readyz` reports not-ready,
 default 120), `DB_CONNECT_MAX_WAIT_SECONDS` (how long to retry the initial
 database connection on boot before exiting, so a database that is still waking
 or was just recreated does not crash-loop the service; default 60, 0 to fail
-fast), `LOG_FORMAT` (JSON by default; set to `text` for human-readable output),
+fast), `WEBHOOK_MAX_ATTEMPTS` (default 5), `WEBHOOK_BASE_BACKOFF_SECONDS`
+(default 5, doubled per retry), `WEBHOOK_POLL_SECONDS` (default 2),
+`LOG_FORMAT` (JSON by default; set to `text` for human-readable output),
 `LOG_LEVEL` (`debug`, `info`, `warn`, or `error`; defaults to `info`),
 `AUTH_ENABLED` (require credentials on `/api/*`; default `true`),
 `AUTH_JWKS_URL` (RS256 signing keys; leave empty to accept API keys only),

@@ -70,6 +70,14 @@ type apiStore interface {
 	DeleteSubscription(context.Context, int64) (bool, error)
 	PendingSSENotifications(context.Context, string, int64, int) ([]store.Notification, error)
 	MarkNotificationDelivered(context.Context, int64) error
+	CreateWebhookSubscription(ctx context.Context, url, secret string, events []string) (store.WebhookSubscription, error)
+	ListWebhookSubscriptions(context.Context) ([]store.WebhookSubscription, error)
+	DeleteWebhookSubscription(context.Context, int64) (bool, error)
+	WebhookDeliveries(context.Context, int64, int) ([]store.WebhookDelivery, error)
+	NotificationPreferences(context.Context, string) (store.NotificationPreference, error)
+	CreateNotificationPreferences(context.Context, store.NotificationPreference) (store.NotificationPreference, error)
+	UpsertNotificationPreferences(context.Context, store.NotificationPreference) (store.NotificationPreference, error)
+	DeleteNotificationPreferences(context.Context, string) error
 	APIKeyValid(ctx context.Context, keyHash string) (bool, error)
 }
 
@@ -149,48 +157,103 @@ type route struct {
 	handler http.HandlerFunc
 }
 
-func (s *Server) routes() []route {
+// rootRoutes are the routes that are not part of the versioned API surface:
+// the service descriptor, probes and the OpenAPI document.
+func (s *Server) rootRoutes() []route {
 	return []route{
 		{"GET", "/{$}", s.index},
 		{"GET", "/healthz", s.health},
 		{"GET", "/readyz", s.ready},
-		{"GET", "/api/institutions", s.institutions},
-		{"GET", "/api/institutions/{address}", s.institution},
-		{"GET", "/api/institutions/{address}/stats", s.institutionStats},
-		{"GET", "/api/institutions/{address}/grants", s.institutionGrants},
-		{"GET", "/api/institutions/{address}/reviews", s.institutionReviews},
-		{"POST", "/api/institutions/{address}/reviews", s.submitInstitutionReview},
-		{"POST", "/api/reviews", s.submitReview},
-		{"GET", "/api/grants", s.grants},
-		{"GET", "/api/grants/due", s.dueTerms},
-		{"GET", "/api/grants/{id}", s.grant},
-		{"GET", "/api/grants/{id}/terms", s.terms},
-		{"POST", "/api/admin/grants/import", s.importGrants},
-		{"GET", "/api/grants/{id}/terms/{index}", s.term},
-		{"GET", "/api/grants/{id}/lifecycle", s.grantLifecycle},
-		{"GET", "/api/activity", s.activity},
-		{"GET", "/api/activity/stream", s.activityStream},
-		{"GET", "/api/subscriptions", s.subscriptions},
-		{"POST", "/api/subscriptions", s.createSubscription},
-		{"GET", "/api/subscriptions/stream", s.subscriptionStream},
-		{"DELETE", "/api/subscriptions/{id}", s.unsubscribe},
-		{"GET", "/api/stats", s.stats},
-		{"GET", "/api/indexer", s.indexer},
 		{"GET", "/openapi.json", s.openapi},
 	}
 }
 
+// apiRoutes maps each endpoint suffix to its handler. Consistent with the
+// versioning rule that a published version never changes, versionedRoutes
+// clones this set under the version prefix, and a breaking change gets its own
+// handler set under the new version instead of editing this list.
+func (s *Server) apiRoutes() []route {
+	return []route{
+		{"GET", "/institutions", s.institutions},
+		{"GET", "/institutions/{address}", s.institution},
+		{"GET", "/institutions/{address}/stats", s.institutionStats},
+		{"GET", "/institutions/{address}/grants", s.institutionGrants},
+		{"GET", "/institutions/{address}/reviews", s.institutionReviews},
+		{"POST", "/institutions/{address}/reviews", s.submitInstitutionReview},
+		{"POST", "/reviews", s.submitReview},
+		{"GET", "/grants", s.grants},
+		{"GET", "/grants/due", s.dueTerms},
+		{"GET", "/grants/{id}", s.grant},
+		{"GET", "/grants/{id}/terms", s.terms},
+		{"GET", "/grants/{id}/terms/{index}", s.term},
+		{"GET", "/grants/{id}/lifecycle", s.grantLifecycle},
+		{"POST", "/admin/grants/import", s.importGrants},
+		{"GET", "/activity", s.activity},
+		{"GET", "/activity/stream", s.activityStream},
+		{"GET", "/subscriptions", s.subscriptions},
+		{"POST", "/subscriptions", s.createSubscription},
+		{"GET", "/subscriptions/stream", s.subscriptionStream},
+		{"DELETE", "/subscriptions/{id}", s.unsubscribe},
+		{"GET", "/stats", s.stats},
+		{"GET", "/indexer", s.indexer},
+		{"GET", "/webhooks", s.listWebhooks},
+		{"POST", "/webhooks", s.createWebhook},
+		{"DELETE", "/webhooks/{id}", s.deleteWebhook},
+		{"GET", "/webhooks/{id}/deliveries", s.webhookDeliveries},
+		{"GET", "/notification-preferences/{address}", s.getNotificationPreferences},
+		{"POST", "/notification-preferences", s.createNotificationPreferences},
+		{"PUT", "/notification-preferences/{address}", s.updateNotificationPreferences},
+		{"DELETE", "/notification-preferences/{address}", s.deleteNotificationPreferences},
+	}
+}
+
+// legacyAPIRoutes mounts the API handlers at the deprecated unversioned
+// /api/* prefix (an alias of /api/v1) and marks their responses deprecated.
+func (s *Server) legacyAPIRoutes() []route {
+	routes := s.apiRoutes()
+	for i, r := range routes {
+		r.pattern = "/api" + r.pattern
+		r.handler = legacyDeprecationHeader(r.handler)
+		routes[i] = r
+	}
+	return routes
+}
+
+// versionedRoutes mounts the API handler set under /api/<version>.
+func (s *Server) versionedRoutes(version string) []route {
+	routes := s.apiRoutes()
+	for i, r := range routes {
+		r.pattern = "/api/" + version + r.pattern
+		routes[i] = r
+	}
+	return routes
+}
+
+// routes is the full route table: root routes, the deprecated unversioned
+// alias, and every versioned handler set. The OpenAPI drift test enumerates
+// this list against the spec.
+func (s *Server) routes() []route {
+	routes := s.rootRoutes()
+	routes = append(routes, s.legacyAPIRoutes()...)
+	routes = append(routes, s.versionedRoutes(apiVersionV1)...)
+	routes = append(routes, s.versionedRoutes(apiVersionV2)...)
+	return routes
+}
+
 // routesMux builds the route table without the metrics wrapper, so tests can
 // assert wiring without executing handlers against a nil store. The Prometheus
-// scrape endpoint at /metrics is served alongside the API routes.
+// scrape endpoint at /metrics is served alongside the API routes. All /api/*
+// traffic goes through the version multiplexer, which delegates to the handler
+// set for the requested API version.
 func (s *Server) routesMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	// "/{$}" matches the root path exactly, so unknown paths still 404
 	// rather than falling through to this handler.
 	mux.Handle("GET /metrics", metrics.Handler())
-	for _, r := range s.routes() {
+	for _, r := range s.rootRoutes() {
 		mux.HandleFunc(r.method+" "+r.pattern, r.handler)
 	}
+	mux.Handle("/api/", s.newVersionMux())
 	return mux
 }
 
@@ -199,31 +262,46 @@ func (s *Server) routesMux() *http.ServeMux {
 // broken deployment to anyone opening the URL directly.
 func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"service":     "tuitio-backend",
-		"description": "Indexer and REST API for Tuitio, a milestone-gated tuition escrow on Stellar",
-		"network":     "testnet",
+		"service":             "tuitio-backend",
+		"description":         "Indexer and REST API for Tuitio, a milestone-gated tuition escrow on Stellar",
+		"network":             "testnet",
+		"api_versions":        []string{apiVersionV1, apiVersionV2},
+		"default_api_version": apiVersionV1,
+		"deprecation_policy":  "breaking changes ship under a new /api/vN prefix; the previous version stays unchanged for at least 90 days",
 		"endpoints": []string{
 			"GET /healthz",
 			"GET /readyz",
-			"GET /api/institutions",
-			"GET /api/institutions/{address}",
-			"GET /api/institutions/{address}/stats",
-			"GET /api/institutions/{address}/grants?status=&limit=&cursor=",
-			"GET /api/grants?sponsor=&institution=&status=&limit=&cursor=",
-			"GET /api/grants/due?as_of=&limit=",
-			"GET /api/grants/{id}",
-			"GET /api/grants/{id}/terms",
-			"POST /api/admin/grants/import",
-			"GET /api/grants/{id}/terms/{index}",
-			"GET /api/grants/{id}/lifecycle",
-			"GET /api/activity?limit=&cursor=",
-			"GET /api/activity/stream",
-			"GET /api/subscriptions?address=",
-			"POST /api/subscriptions",
-			"DELETE /api/subscriptions/{id}",
-			"GET /api/subscriptions/stream?address=",
-			"GET /api/stats",
-			"GET /api/indexer",
+			"GET /api/v1/institutions",
+			"GET /api/v1/institutions/{address}",
+			"GET /api/v1/institutions/{address}/stats",
+			"GET /api/v1/institutions/{address}/grants?status=&limit=&cursor=",
+			"GET /api/v1/institutions/{address}/reviews",
+			"POST /api/v1/institutions/{address}/reviews",
+			"POST /api/v1/reviews",
+			"GET /api/v1/grants?sponsor=&institution=&status=&limit=&cursor=",
+			"GET /api/v1/grants/due?as_of=&limit=",
+			"GET /api/v1/grants/{id}",
+			"GET /api/v1/grants/{id}/terms",
+			"GET /api/v1/grants/{id}/terms/{index}",
+			"GET /api/v1/grants/{id}/lifecycle",
+			"GET /api/v1/activity?limit=&cursor=",
+			"GET /api/v1/activity/stream",
+			"GET /api/v1/subscriptions?address=",
+			"POST /api/v1/subscriptions",
+			"DELETE /api/v1/subscriptions/{id}",
+			"GET /api/v1/subscriptions/stream?address=",
+			"GET /api/v1/stats",
+			"GET /api/v1/indexer",
+			"POST /api/v1/admin/grants/import",
+			"GET /api/v1/webhooks",
+			"POST /api/v1/webhooks",
+			"DELETE /api/v1/webhooks/{id}",
+			"GET /api/v1/webhooks/{id}/deliveries",
+			"GET /api/v1/notification-preferences/{address}",
+			"POST /api/v1/notification-preferences",
+			"PUT /api/v1/notification-preferences/{address}",
+			"DELETE /api/v1/notification-preferences/{address}",
+			"GET /api/v2/* (same routes, next breaking-change line)",
 			"GET /metrics",
 			"GET /openapi.json",
 		},
